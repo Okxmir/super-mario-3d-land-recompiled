@@ -12,6 +12,8 @@ from lab_lut import lut_gpu, lut_header, lut_pica
 from lab_vertex_pairs import paired_vertices
 from lab_overlap import overlap_gpu, overlap_gpu_header, overlap_pica
 from native_surface_scanout import native_surface_scanout
+from lab_lut_versions import lut_versions
+from lab_title_menu import title_menu_frontend, title_menu_gpu, title_menu_header, title_menu_pica
 from display_options import frontend_options, settings_options, settings_fields, texture_options
 from prepare_runtime import edit, prepare
 from reserve_runtime import reserve_frontend, reserve_pica
@@ -519,10 +521,14 @@ def main():
         '        fresh ? std::optional<uint64_t>{fingerprint} : std::nullopt)'))
     edit(src / 'video/gpu/gpu.cpp', lambda source: bound_upload_staging(protect_sampled_textures(vulkan_scheduling(source))))
     edit(src / 'video/gpu/gpu.cpp', lambda source: native_surface_scanout(overlap_gpu(indexed_gpu(lut_gpu(source)))))
+    edit(src / 'video/gpu/gpu.cpp', lambda source: title_menu_gpu(lut_versions(source)))
     edit(src / 'frontend/settings.h', settings_fields)
     edit(src / 'frontend/settings.cpp', settings_options)
     edit(src / 'frontend/sdl.cpp', lambda source: reserve_frontend(frontend_options(source)))
+    edit(src / 'frontend/sdl.cpp', title_menu_frontend)
     edit(src / 'video/pica.cpp', reserve_pica)
+    edit(src / 'video/pica.cpp', title_menu_pica)
+    edit(src / 'video/pica.h', title_menu_header)
     edit(src / 'video/gpu/gpu.h', lambda source: source.replace('SDL_GPUTexture *top_frame(',
         'void remember_alon_top_buffer(uint32_t address);\nSDL_GPUTexture *top_frame(', 1))
     edit(src / 'hle/gsp.cpp', alon_gsp)
