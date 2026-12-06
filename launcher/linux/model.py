@@ -15,8 +15,13 @@ EXE = "SuperMario3DLandRecompiled"
 FILES = (EXE, "SM3DL-EUR.cxi", "mii.romfs", "shared-font.bcfnt")
 LANGUAGES = {"English": ("en", 1), "French": ("fr", 2), "German": ("de", 3), "Italian": ("it", 4),
              "Spanish": ("es", 5), "Dutch": ("nl", 8), "Portuguese": ("pt", 9), "Russian": ("ru", 10)}
-VERSION = "1.1.10"
+VERSION = "1.1.11"
 PACKS = ("None", "1080p", "4K")
+GRAPHICS = {
+    "fps_target": ("60", "30"), "resolution": ("2", "1", "4"), "aspect_ratio": ("1", "0", "2"),
+    "single_screen": ("0", "1"), "fullscreen": ("0", "1"), "vsync": ("1", "0"),
+    "hd_quality": ("0", "1", "2"),
+}
 VERSION_RE = re.compile(r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}\Z")
 
 
@@ -27,8 +32,11 @@ def version_key(value):
 
 
 def digest(path):
+    checksum = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        while chunk := stream.read(1024 * 1024):
+            checksum.update(chunk)
+    return checksum.hexdigest()
 
 
 def write_text(path, data):
@@ -176,6 +184,24 @@ class Session:
         root = self.profile(folder) / "hd-textures"
         return ["None"] + [label for index, label in enumerate(PACKS[1:], 1) if ready(root / info[index].folder)]
 
+    def graphics(self, folder=None):
+        folder = folder if folder is not None else self.installation()
+        game = read_ini(self.profile(folder) / "settings.ini") if folder is not None else {}
+        legacy = dict(self.prefs.get("graphics") or {})
+        hd = self.prefs.get("hd")
+        if hd in PACKS:
+            legacy["hd_quality"] = str(PACKS.index(hd))
+        pending = self.prefs.get("graphics_pending") or {}
+        return {key: next((v for v in (pending.get(key), game.get(key), legacy.get(key)) if v in options), options[0])
+                for key, options in GRAPHICS.items()}
+
+    def set_graphics(self, changes):
+        pending = dict(self.prefs.get("graphics_pending") or {})
+        pending.update({key: value for key, value in changes.items() if key in GRAPHICS and value in GRAPHICS[key]})
+        if pending:
+            self.prefs["graphics_pending"] = pending
+            self.save()
+
     def play(self):
         if self.update_required:
             raise ValueError("Install the required launcher update first.")
@@ -186,18 +212,20 @@ class Session:
             raise ValueError("Build or link the game first.")
         profile = self.profile(folder)
         settings = read_ini(profile / "settings.ini")
-        settings.update({"fps_target": "60", "resolution": "2", "aspect_ratio": "1", "single_screen": "0",
-                         "picture_in_picture": "0", "smart_layout": "0", "swap_screens": "0",
-                         "fullscreen": "0", "gpu_renderer": "1", "vsync": "1"})
-        settings.update(self.prefs.get("graphics", {}))
+        for key in ("picture_in_picture", "smart_layout", "swap_screens", "gpu_renderer"):
+            settings.setdefault(key, "1" if key == "gpu_renderer" else "0")
+        settings.update(self.graphics(folder))
         settings.update(self.prefs.get("bindings", {}))
         settings["language"] = LANGUAGES.get(self.prefs.get("language"), LANGUAGES["English"])[1]
-        selected = self.prefs.get("hd", "None")
-        settings["hd_quality"] = PACKS.index(selected) if selected in self.available_hd(folder) else 0
+        if PACKS[int(settings["hd_quality"])] not in self.available_hd(folder):
+            settings["hd_quality"] = "0"
         write_text(profile / "settings.ini", "".join(f"{key}={value}\n" for key, value in settings.items()))
-        return subprocess.Popen([folder / EXE], cwd=folder, env={
+        process = subprocess.Popen([folder / EXE], cwd=folder, env={
             **os.environ, "SM3DL_DATA_DIR": str(profile), "SM3DL_SAVE_DIR": str(self.save_profile(folder))
         }, stdin=subprocess.DEVNULL)
+        if self.prefs.pop("graphics_pending", None) is not None:
+            self.save()
+        return process
 
     def build(self, rom, language, hd, four_k, report):
         if self.update_required or not rom_file(rom):
@@ -227,6 +255,7 @@ class Session:
                 warning = configure(self.game, hd, emit, four_k=four_k)
                 packs = self.available_hd(self.game)
                 self.prefs["hd"] = "4K" if four_k and "4K" in packs else "1080p" if hd and "1080p" in packs else "None"
+                self.set_graphics({"hd_quality": str(PACKS.index(self.prefs["hd"]))})
             self.prefs.pop("linked", None)
             self.save()
             write_text(self.receipt, json.dumps({"version": self.version, "revision": self.revision,

@@ -16,6 +16,12 @@ internal sealed partial class Launcher
     private DateTime etaStarted;
     private double etaFirst;
     private string hdProgress;
+    private static readonly System.Collections.Generic.Dictionary<string, string> GraphicControls =
+        new System.Collections.Generic.Dictionary<string, string> {
+            { "FpsBox", "fps_target" }, { "ScaleBox", "resolution" }, { "AspectBox", "aspect_ratio" },
+            { "LayoutBox", "single_screen" }, { "TextureBox", "hd_quality" },
+            { "FullscreenCheck", "fullscreen" }, { "VsyncCheck", "vsync" }
+        };
 
     private void ResolveGame()
     {
@@ -25,7 +31,7 @@ internal sealed partial class Launcher
             (LauncherCore.ValidGame(core.LocalExe) ? core.LocalExe : null);
     }
 
-    private void SettingsChanged()
+    private void SettingsChanged(string changed)
     {
         if (updating) return;
         prefs["fps_target"] = Value("FpsBox");
@@ -38,6 +44,8 @@ internal sealed partial class Launcher
         prefs["vsync"] = Checked("VsyncCheck") ? "1" : "0";
         prefs["pack1080"] = Checked("Pack1080Check") ? "1" : "0";
         prefs["pack4k"] = Checked("Pack4kCheck") ? "1" : "0";
+        string key;
+        if (GraphicControls.TryGetValue(changed, out key)) prefs["pending_" + key] = prefs[key];
         SavePreferences();
         RefreshState();
     }
@@ -120,13 +128,14 @@ internal sealed partial class Launcher
         }
         ResolveGame();
         if (exe == null) { ShowPage(Rom); return; }
+        // The game can save graphics settings itself. Only explicit changes
+        // in this launcher take precedence over the next launch's profile.
+        PopulateOptions();
         var settings = new System.Collections.Generic.Dictionary<string, string> {
             { "fps_target", Value("FpsBox") },
             { "resolution", Value("ScaleBox") },
             { "aspect_ratio", Value("AspectBox") },
             { "single_screen", Value("LayoutBox") },
-            { "picture_in_picture", "0" }, { "smart_layout", "0" }, { "swap_screens", "0" },
-            { "gpu_renderer", "1" },
             { "hd_quality", Value("TextureBox") },
             { "fullscreen", Checked("FullscreenCheck") ? "1" : "0" },
             { "vsync", Checked("VsyncCheck") ? "1" : "0" },
@@ -141,11 +150,14 @@ internal sealed partial class Launcher
             int code = game.ExitCode;
             running = null;
             game.Dispose();
+            PopulateOptions();
             RefreshState();
             if (code != 0) Error("The game closed with exit code " + code + ".");
         }));
         try {
             if (!game.Start()) throw new InvalidOperationException("The game did not start.");
+            foreach (string key in GraphicControls.Values) prefs.Remove("pending_" + key);
+            SavePreferences();
         } catch {
             running = null;
             game.Dispose();
@@ -200,6 +212,33 @@ internal sealed partial class Launcher
             }
             started.Dispose();
         }
+        string settingsPath = Path.Combine(core.Profile(exe), "settings.ini");
+        var savedInGame = LauncherCore.ReadSettings(settingsPath);
+        savedInGame["fps_target"] = "60";
+        savedInGame["resolution"] = "4";
+        savedInGame["swap_screens"] = "1";
+        LauncherCore.WriteSettings(settingsPath, savedInGame);
+        OpenSettings(Graphics);
+        if (Value("FpsBox") != "60" || Value("ScaleBox") != "4")
+            throw new InvalidOperationException("The launcher ignored the game's saved graphics options.");
+        Find<ComboBox>("ScaleBox").SelectedIndex = 1; // deliberately override one field only
+        ShowPage(Home);
+        Launch();
+        started = running;
+        if (started == null) throw new InvalidOperationException("The game did not relaunch.");
+        try {
+            var cfg = LauncherCore.ReadSettings(settingsPath);
+            if (LauncherCore.Get(cfg, "fps_target", "") != "60" || LauncherCore.Get(cfg, "resolution", "") != "2" ||
+                LauncherCore.Get(cfg, "swap_screens", "") != "1" || prefs.ContainsKey("pending_resolution"))
+                throw new InvalidOperationException("Relaunch did not preserve the game settings and the one explicit override.");
+        } finally {
+            running = null;
+            if (!started.HasExited && (!started.CloseMainWindow() || !started.WaitForExit(4500))) {
+                started.Kill();
+                started.WaitForExit(3000);
+            }
+            started.Dispose();
+        }
     }
 
     private void VerifyReadyLayout()
@@ -243,7 +282,7 @@ internal sealed partial class Launcher
         if (page != OptionsScreen) throw new InvalidOperationException("The options page did not open.");
         Find<ComboBox>("LanguageBox").SelectedIndex = 1;
         Find<CheckBox>("Pack4kCheck").IsChecked = true;
-        SettingsChanged();
+        SettingsChanged("Pack4kCheck");
         Press("WizardNext");
         if (page != Compile || !Find<Button>("BuildButton").IsEnabled ||
             !Find<TextBlock>("BuildSelection").Text.Contains("French") ||
@@ -326,6 +365,7 @@ internal sealed partial class Launcher
             string profile = exe == null ? null : core.Profile(exe);
             prefs["hd_quality"] = use4K && LauncherCore.HasPack(profile, 2) ? "2" :
                 (use1080 && LauncherCore.HasPack(profile, 1) ? "1" : "0");
+            prefs["pending_hd_quality"] = prefs["hd_quality"];
             SavePreferences();
             PopulateOptions();
             progress = 100;

@@ -13,7 +13,7 @@ import threading
 import time
 from pathlib import Path
 
-from model import APP, EXE, LANGUAGES, Session, read_ini, rom_file, version_key
+from model import APP, EXE, LANGUAGES, PACKS, Session, read_ini, rom_file, version_key
 from controls import BINDINGS, PAD_NAMES, SdlGamepads, draw_handheld, keyboard_name
 import updater
 
@@ -358,7 +358,7 @@ class Launcher:
         self.label(self.body, "Graphics settings", 21, bold=True).pack(anchor="w", pady=(0, 12))
         card = self.frame(self.body)
         card.pack(fill="x", ipady=7)
-        previous = self.model.prefs.get("graphics", {})
+        previous = self.model.graphics()
         variables = {}
         choices = (("Frame rate", "fps_target", {"30 FPS": "30", "60 FPS": "60"}, "60"),
                    ("Upscaling", "resolution", {"1×": "1", "2×": "2", "4×": "4"}, "2"),
@@ -378,12 +378,16 @@ class Launcher:
         row.pack(fill="x", padx=12, pady=3)
         self.label(row, "HD textures").pack(side="left")
         available = self.model.available_hd(self.model.installation())
-        hd = self.tk.StringVar(value=self.model.prefs.get("hd") if self.model.prefs.get("hd") in available else "None")
+        selected_hd = PACKS[int(previous["hd_quality"])]
+        visible_hd = selected_hd if selected_hd in available else "None"
+        hd = self.tk.StringVar(value=visible_hd)
         self.ttk.Combobox(row, textvariable=hd, values=available, state="readonly", width=24).pack(side="right")
         def save():
-            self.model.prefs["graphics"] = {key: names[var.get()] for key, (var, names) in variables.items()}
-            self.model.prefs["hd"] = hd.get()
-            self.model.save()
+            changes = {key: names[var.get()] for key, (var, names) in variables.items()
+                       if names[var.get()] != previous[key]}
+            if hd.get() != visible_hd:
+                changes["hd_quality"] = str(PACKS.index(hd.get()))
+            self.model.set_graphics(changes)
             self.show("home")
         self.button(self.body, "Save settings", save, BLUE).pack(anchor="e", pady=12)
         self.label(self.body, "Settings apply on the next launch. Only installed HD packs are shown.", color=MUTED).pack(anchor="w")

@@ -2,11 +2,14 @@
 set -euo pipefail
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-if [[ -f "$root/launcher/linux/launcher.py" ]]; then
-    if ! command -v python3 >/dev/null 2>&1; then
-        printf '%s\n' 'Python 3.11 or newer is required. See BUILD.md.' >&2
+require_python() {
+    if ! command -v python3 >/dev/null 2>&1 || ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))'; then
+        printf '%s\n' 'Python 3.10 or newer is required. See BUILD.md.' >&2
         exit 1
     fi
+}
+if [[ -f "$root/launcher/linux/launcher.py" ]]; then
+    require_python
     active="$root"
     if [[ -f "$root/launcher-release.json" && -f "$root/LauncherData/active-linux-launcher.txt" ]]; then
         read -r release < "$root/LauncherData/active-linux-launcher.txt" || true
@@ -26,8 +29,5 @@ elif [[ ! -f "$root/tools/linux_builder.py" ]]; then
     printf '%s\n' 'Builder files are missing. Extract the whole Linux .tar.gz with its folders intact.' >&2
     exit 1
 fi
-if ! command -v python3 >/dev/null 2>&1; then
-    printf '%s\n' 'Python 3 is required. Install the Linux packages listed in BUILD.md.' >&2
-    exit 1
-fi
+require_python
 exec python3 "$root/tools/linux_builder.py" "$@"

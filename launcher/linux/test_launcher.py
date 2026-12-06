@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -40,6 +41,7 @@ class LauncherTest(unittest.TestCase):
         self.assertTrue(session.rebuild_required)
         with self.assertRaisesRegex(ValueError, "Rebuild"):
             session.play()
+
         self.make_game(session.game)
         session.prefs.update(save_from=str(self.linked), language="French",
                              bindings={"key_b": "G", "pad_b": "righttrigger"})
@@ -56,6 +58,14 @@ class LauncherTest(unittest.TestCase):
         (session.game / EXE).write_bytes(b"modified game")
         with self.assertRaisesRegex(ValueError, "Rebuild"):
             session.play()
+
+    def test_receipt_digest_does_not_depend_on_python_311_helper(self):
+        content = b"launcher" * (256 * 1024) + b"tail"
+        executable = self.linked / EXE
+        executable.write_bytes(content)
+        with patch.object(hashlib, "file_digest", create=True,
+                          side_effect=AssertionError("not available on Python 3.10")):
+            self.assertEqual(digest(executable), hashlib.sha256(content).hexdigest())
 
     def test_build_bridge_forwards_rom_language_and_isolates_output(self):
         rom = self.root / "European game.3ds"
@@ -76,6 +86,38 @@ class LauncherTest(unittest.TestCase):
         self.assertTrue(session.verified_game())
         self.assertIn("Build stage: Writing game files", lines)
         self.assertEqual(session.save_profile(session.game), session.profile(self.linked))
+
+    def test_in_game_graphics_survive_the_next_play_and_launcher_restart(self):
+        session = self.model
+        self.make_game(session.game)
+        with patch("model.subprocess.Popen"):
+            session.play()
+        settings = session.profile(session.game) / "settings.ini"
+        settings.write_text("fps_target=30\nresolution=4\nhd_quality=0\nswap_screens=1\n", encoding="utf-8")
+        restarted = Session(APP, session.install)
+        with patch("model.subprocess.Popen"):
+            restarted.play()
+        written = read_ini(settings)
+        self.assertEqual(written["fps_target"], "30")
+        self.assertEqual(written["resolution"], "4")
+        self.assertEqual(written["swap_screens"], "1")
+
+    def test_explicit_graphics_edit_overrides_only_its_field_once(self):
+        session = self.model
+        self.make_game(session.game)
+        settings = session.profile(session.game) / "settings.ini"
+        settings.parent.mkdir()
+        settings.write_text("fps_target=30\nresolution=1\nhd_quality=0\n", encoding="utf-8")
+        session.set_graphics({"resolution": "4"})
+        restarted = Session(APP, session.install)
+        with patch("model.subprocess.Popen"):
+            restarted.play()
+        self.assertEqual(read_ini(settings)["resolution"], "4")
+        self.assertEqual(read_ini(settings)["fps_target"], "30")
+        settings.write_text("fps_target=30\nresolution=2\n", encoding="utf-8")
+        with patch("model.subprocess.Popen"):
+            restarted.play()
+        self.assertEqual(read_ini(settings)["resolution"], "2")
 
     def test_update_select_and_secure_archive(self):
         major, minor, patch = version_key(self.model.version)

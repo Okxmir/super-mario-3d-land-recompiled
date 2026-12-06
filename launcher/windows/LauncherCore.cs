@@ -13,7 +13,7 @@ using System.Text.RegularExpressions;
 internal sealed class LauncherCore
 {
     internal const string GameName = "SuperMario3DLandRecompiled.exe";
-    internal const string Revision = "dd0879349d5efb9192901da31606fda5e4d1a0a0";
+    internal const string Revision = "f32c384d192783461f3f65d0e377ce611c19b01e";
     internal static readonly string[] Languages = { "en", "fr", "de", "it", "es", "nl", "pt", "ru" };
     internal static readonly int[] LanguageIds = { 1, 2, 3, 4, 5, 8, 9, 10 };
     private static readonly string[] RequiredFiles = {
@@ -137,6 +137,8 @@ internal sealed class LauncherCore
         string profile = Profile(exe);
         string path = Path.Combine(profile, "settings.ini");
         var settings = ReadSettings(path);
+        foreach (string key in new[] { "picture_in_picture", "smart_layout", "swap_screens", "gpu_renderer" })
+            if (!settings.ContainsKey(key)) settings[key] = key == "gpu_renderer" ? "1" : "0";
         foreach (var pair in graphics) settings[pair.Key] = pair.Value;
         WriteSettings(path, settings);
         var start = new ProcessStartInfo(exe);

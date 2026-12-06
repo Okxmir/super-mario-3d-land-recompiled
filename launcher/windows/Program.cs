@@ -80,7 +80,7 @@ internal static class Program
                             File.WriteAllText(args[3], "Home, ROM selection, options, compile summary and log navigation verified.");
                         } else {
                             launcher.VerifyPlay();
-                            File.WriteAllText(args[3], "Game window opened after keyboard capture and SDL virtual controller checks. Both remaps reached the isolated game profile.");
+                            File.WriteAllText(args[3], "Game window opened with both remaps. Relaunch preserved in-game graphics settings and applied only the explicit launcher override.");
                         }
                         app.Shutdown();
                     } catch (Exception error) {

@@ -93,9 +93,9 @@ internal sealed partial class Launcher
             }
         };
         foreach (string name in new[] { "FpsBox", "ScaleBox", "AspectBox", "LayoutBox", "TextureBox", "LanguageBox" })
-            Find<ComboBox>(name).SelectionChanged += (s, e) => SettingsChanged();
+            Find<ComboBox>(name).SelectionChanged += (s, e) => SettingsChanged(name);
         foreach (string name in new[] { "FullscreenCheck", "VsyncCheck", "Pack1080Check", "Pack4kCheck" })
-            Find<CheckBox>(name).Click += (s, e) => SettingsChanged();
+            Find<CheckBox>(name).Click += (s, e) => SettingsChanged(name);
         if (File.Exists(core.Log) && !demo) {
             using (var log = new FileStream(core.Log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) {
                 log.Seek(Math.Max(0, log.Length - 30000), SeekOrigin.Begin);
@@ -162,6 +162,7 @@ internal sealed partial class Launcher
     private void OpenSettings(int index)
     {
         if (busy && index != Journal) return;
+        if (index == Graphics) PopulateOptions();
         if (page < Graphics) settingsReturn = page;
         ShowPage(index);
     }
@@ -237,23 +238,29 @@ internal sealed partial class Launcher
     {
         updating = true;
         try {
-            Options("FpsBox", Pref("fps_target", "60"), new[] { "30", "60" }, new[] { "30 FPS", "60 FPS" });
-            Options("ScaleBox", Pref("resolution", "2"), new[] { "1", "2", "4" }, new[] { "1×", "2×", "4×" });
-            Options("AspectBox", Pref("aspect_ratio", "1"), new[] { "0", "1", "2" }, new[] { "Original · 5:3", "16:9", "21:9 · experimental" });
-            Options("LayoutBox", Pref("single_screen", "0"), new[] { "0", "1" }, new[] { "Stacked screens", "Widescreen" });
+            string profile = exe == null ? null : core.Profile(exe);
+            var game = profile == null ? new Dictionary<string, string>() : LauncherCore.ReadSettings(Path.Combine(profile, "settings.ini"));
+            Options("FpsBox", Graphic(game, "fps_target", "60"), new[] { "30", "60" }, new[] { "30 FPS", "60 FPS" });
+            Options("ScaleBox", Graphic(game, "resolution", "2"), new[] { "1", "2", "4" }, new[] { "1×", "2×", "4×" });
+            Options("AspectBox", Graphic(game, "aspect_ratio", "1"), new[] { "0", "1", "2" }, new[] { "Original · 5:3", "16:9", "21:9 · experimental" });
+            Options("LayoutBox", Graphic(game, "single_screen", "0"), new[] { "0", "1" }, new[] { "Stacked screens", "Widescreen" });
             Options("LanguageBox", Pref("language", "en"), LauncherCore.Languages, new[] { "English", "French", "German", "Italian", "Spanish", "Dutch", "Portuguese", "Russian" });
             var keys = new List<string> { "0" };
             var labels = new List<string> { "None" };
-            string profile = exe == null ? null : core.Profile(exe);
             if (LauncherCore.HasPack(profile, 1)) { keys.Add("1"); labels.Add("1080p"); }
             if (LauncherCore.HasPack(profile, 2)) { keys.Add("2"); labels.Add("4K"); }
-            Options("TextureBox", Pref("hd_quality", "0"), keys.ToArray(), labels.ToArray());
+            Options("TextureBox", Graphic(game, "hd_quality", "0"), keys.ToArray(), labels.ToArray());
             Find<ComboBox>("TextureBox").IsEnabled = keys.Count > 1;
-            SetChecked("FullscreenCheck", Pref("fullscreen", "0"));
-            SetChecked("VsyncCheck", Pref("vsync", "1"));
+            SetChecked("FullscreenCheck", Graphic(game, "fullscreen", "0"));
+            SetChecked("VsyncCheck", Graphic(game, "vsync", "1"));
             SetChecked("Pack1080Check", Pref("pack1080", "1"));
             SetChecked("Pack4kCheck", Pref("pack4k", "0"));
         } finally { updating = false; }
+    }
+
+    private string Graphic(IDictionary<string, string> game, string key, string fallback)
+    {
+        return Pref("pending_" + key, LauncherCore.Get(game, key, Pref(key, fallback)));
     }
 
     private void Options(string name, string selected, string[] values, string[] labels)
