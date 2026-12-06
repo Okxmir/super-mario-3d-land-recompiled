@@ -46,7 +46,7 @@ The game opens directly at the title screen without the StreetPass setup. The pr
 
 ## Linux x86-64
 
-Use a C++20 compiler, CMake 3.24 or newer, Ninja, and Python 3.11 or newer with Pillow and PyPNG. If a working Rust and Cargo 1.90+ are not already available, the builder downloads and verifies a local copy of both. There is no need to install Rust yourself, use `rustup`, or put `cargo` in `tools`. The first build needs internet access. Install the other packages below on Ubuntu 24.04, or use your distribution's equivalents.
+Use a C++20 compiler, CMake 3.24 or newer, Ninja, and Python 3.10 or newer with Pillow and PyPNG. If a working Rust and Cargo 1.90+ are not already available, the builder downloads and verifies a local copy of both. There is no need to install Rust yourself, use `rustup`, or put `cargo` in `tools`. The first build needs internet access. Install the other packages below on Ubuntu 24.04, or use your distribution's equivalents.
 
 ```bash
 sudo apt update
@@ -68,7 +68,7 @@ bash build.sh --cartridge "YourRom.3ds" --language en &&
 
 Use `--language en`, `fr`, `de`, `es`, `it`, `nl`, `pt`, or `ru`. Omit the option to keep a saved language preference. The build runs the same tests as the Windows build. It writes the executable and required local files to `dist/linux-x64`. Keep the files together. Saves and display preferences are stored in `userdata` beside the executable.
 
-For the graphical launcher, extract the entire Linux `.tar.gz` using **Extract Here** or `tar -xzf Super-Mario-3D-Land-Linux-x64-v1.1.10.tar.gz`. Keep the extracted folders together. In that folder (or in a Git checkout), run `bash SuperMario3DLandBuilder`. Choose **Set up the game**, select the ROM, language and optional texture packs, then choose **Build**. Select **Play** when the build finishes. The launcher keeps the new game under `LauncherData/Game`, with its log at `LauncherData/build.log`; your ROM stays in place. `bash SuperMario3DLandBuilder --build-menu` opens the ROM picker directly.
+For the graphical launcher, extract the entire Linux `.tar.gz` using **Extract Here** or `tar -xzf Super-Mario-3D-Land-Linux-x64-v1.1.11.tar.gz`. Keep the extracted folders together. In that folder (or in a Git checkout), run `bash SuperMario3DLandBuilder`. Choose **Set up the game**, select the ROM, language and optional texture packs, then choose **Build**. Select **Play** when the build finishes. The launcher keeps the new game under `LauncherData/Game`, with its log at `LauncherData/build.log`; your ROM stays in place. `bash SuperMario3DLandBuilder --build-menu` opens the ROM picker directly.
 
 **Settings → Controls** offers an interactive handheld diagram and separate keyboard and controller bindings. A shared SDL3 library enables live controller capture on Linux; manual button selection works without it. Either input change takes effect at the next launch. See [the launcher guide](launcher/README.md) for packaging and automatic updates.
 

@@ -11,7 +11,7 @@ inline constexpr int COURSE_HUD_WIDTH = COURSE_HUD_ROW_WIDTH + COURSE_HUD_LABEL_
 inline constexpr int COURSE_HUD_HEIGHT = 40;
 inline constexpr int COURSE_HUD_SCALE = 4;
 
-enum class CoursePause { None, Buttons, Confirmation };
+enum class CoursePause { None, Buttons, MapButtons, Confirmation };
 
 struct CoursePauseFrame {
     CoursePause panel = CoursePause::None;

@@ -1,10 +1,12 @@
-// Draw complete 3D lists with one packed vertex per distinct source index.
+// Draw complete 3D lists with one packed vertex per distinct source index/sign.
 // Draw order, clipping/culling and vertex bits match the expanded path.
 bool indexed_triangles(const Vertex *source, size_t count, const uint16_t *draw, uint32_t n) {
     static const bool disabled = std::getenv("SM3DL_LAB_EXPAND_TRIANGLES") != nullptr;
     static const bool verify = std::getenv("SM3DL_LAB_VERIFY_TRIANGLES") != nullptr;
+    const bool align_quat = (cur.fu.flags[0] & 1) != 0;
     if (disabled || cur_skip || interp_on || draw_fills_screen || (cur_ky != 1.0f && draw_geom.valid) ||
-        count * 2 > n || count > 65536 || vertices.size() != cur.first || hud_scale() < 1.0f)
+        count * 2 > n || count > (align_quat ? 32768u : 65536u) ||
+        vertices.size() != cur.first || hud_scale() < 1.0f)
         return false;
     // Mixed/2D geometry needs the existing per-triangle anchoring rules.
     for (size_t i = 0; i < count; ++i) {
@@ -23,7 +25,9 @@ bool indexed_triangles(const Vertex *source, size_t count, const uint16_t *draw,
     }
     static std::vector<int32_t> slots;
     static std::vector<std::array<float, 2>> normalized;
-    slots.assign(count, -1);
+    // Both signs of a vertex can be needed in a single draw. The guard above
+    // ensures both sets of slots fit within the 16-bit index buffer.
+    slots.assign(align_quat ? count * 2 : count, -1);
     const bool cull = cur_cull == 1 || cur_cull == 2;
     if (cull) {
         normalized.resize(count);
@@ -52,14 +56,20 @@ bool indexed_triangles(const Vertex *source, size_t count, const uint16_t *draw,
                 if ((cur_cull == 1 && area >= 0) || (cur_cull == 2 && area <= 0)) continue;
             }
         }
-        for (uint16_t index : {i0, i1, i2}) {
-            int32_t &slot = slots[index];
+        const auto emit = [&](uint16_t index, bool negate) {
+            int32_t &slot = slots[index + (negate ? count : 0)];
             if (slot < 0) {
                 slot = int32_t(vertices.size() - cur.first);
-                vertices.push_back(lab_pack_vertex(source[index], kx, ky, 0.0f));
+                GpuVertex vertex = lab_pack_vertex(source[index], kx, ky, 0.0f);
+                if (negate) negate_lighting_quaternion(vertex.quat);
+                vertices.push_back(vertex);
             }
             lab_indices.push_back(uint16_t(slot));
-        }
+        };
+        const float *first = source[i0].a + QUAT;
+        emit(i0, false);
+        emit(i1, align_quat && opposite_lighting_quaternion(first, source[i1].a + QUAT));
+        emit(i2, align_quat && opposite_lighting_quaternion(first, source[i2].a + QUAT));
     }
     cur.index_count = uint32_t(lab_indices.size()) - cur.index_first;
     if (verify) {

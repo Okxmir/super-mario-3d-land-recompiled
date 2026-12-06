@@ -11,7 +11,8 @@ std::string title_menu_texture_report();''')
 
 
 def title_menu_pica(source):
-    source = once(source, '#include "course_touch.h"', '#include "course_touch.h"\n#include "title_menu.h"')
+    source = once(source, '#include "course_touch.h"',
+                  '#include "course_touch.h"\n#include "title_menu.h"\n#include "hd_texture_pack.h"')
     source = once(source, 'void count_draw(bool is_3d) {', '''#include "title_menu_scan.inc"
 
 void count_draw(bool is_3d) {
@@ -21,7 +22,10 @@ void count_draw(bool is_3d) {
         title_menu_scan.observe();''')
     source = once(source, '        course_touch_scan.publish();', '        course_touch_scan.publish();\n        title_menu_scan.publish();')
     return once(source, 'SceneInfo scene_info() {', '''sm3dl::TitlePanel title_panel() {
-    return title_menu_scan.panel.load(std::memory_order_relaxed);
+    const auto panel = title_menu_scan.panel.load(std::memory_order_relaxed);
+    if (panel == sm3dl::TitlePanel::None && !gpu::active() &&
+        course_touch_scan.native_pause.load(std::memory_order_relaxed)) return sm3dl::TitlePanel::NativePause;
+    return panel;
 }
 
 std::string title_menu_texture_report() {
@@ -122,7 +126,7 @@ def title_menu_frontend(source):
                   '            if (i == 0 && layout.title_menu == sm3dl::TitlePanel::None &&\n'
                   '                shown_gpu[0] && s.widescreen_layout() && !s.picture_in_picture) {')
     source = once(source, '        fatal("F9 did not select the upper screen on its own");', '''        fatal("F9 did not select the upper screen on its own");
-    for (const auto panel : {sm3dl::TitlePanel::Prompt, sm3dl::TitlePanel::Menu}) {
+    for (const auto panel : {sm3dl::TitlePanel::Prompt, sm3dl::TitlePanel::Menu, sm3dl::TitlePanel::NativePause}) {
         selected.title_menu = panel;
         selected.update();
         const auto &dst = selected.rect[1];

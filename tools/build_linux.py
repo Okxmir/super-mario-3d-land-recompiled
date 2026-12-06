@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+from http.client import IncompleteRead
 import os
 from pathlib import Path
 import platform
@@ -10,6 +11,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from urllib.error import HTTPError, URLError
 import urllib.request
 import zipfile
 
@@ -39,21 +42,36 @@ LANGUAGES = {"en": 1, "fr": 2, "de": 3, "it": 4, "es": 5, "nl": 8, "pt": 9, "ru"
 
 
 def digest(path):
+    checksum = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        while chunk := stream.read(1024 * 1024):
+            checksum.update(chunk)
+    return checksum.hexdigest()
 
 
 def download(name, url, sha256):
     path = UPSTREAM / name
     if path.is_file():
-        if digest(path) != sha256:
-            raise ValueError(f"SHA-256 mismatch for {path}")
-        return path
+        if digest(path) == sha256:
+            return path
+        # A previous interrupted or damaged download should not make every
+        # subsequent build fail. Leave it untouched until a verified copy is ready.
+        print(f"Cached {name} failed verification; downloading a fresh copy", flush=True)
     print(f"Downloading {name}", flush=True)
     with tempfile.TemporaryDirectory(dir=UPSTREAM) as work:
         candidate = Path(work) / name
-        with urllib.request.urlopen(url, timeout=90) as response, candidate.open("wb") as output:
-            shutil.copyfileobj(response, output)
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(url, timeout=90) as response, candidate.open("wb") as output:
+                    shutil.copyfileobj(response, output)
+            except (URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
+                transient = not isinstance(error, HTTPError) or error.code in {408, 429, 500, 502, 503, 504}
+                if attempt == 2 or not transient:
+                    raise
+                print(f"Download interrupted for {name}; retrying ({attempt + 2}/3)", flush=True)
+                time.sleep(2**attempt)
+            else:
+                break
         if digest(candidate) != sha256:
             raise ValueError(f"SHA-256 mismatch for {name}")
         candidate.replace(path)
@@ -165,9 +183,11 @@ def prepare_system_resources():
     target = EXTRACTED / "shared-font.bcfnt"
     if not target.is_file():
         font = source / "shared_font"
-        python("create_png.py", cwd=font)
+        print("Generating the shared system font (first build only)", flush=True)
+        python(ROOT / "tools/render_shared_font.py", "create_png.py", cwd=font)
         for glyph in (font / "reserved_unicode_chars").glob("*.png"):
             shutil.copyfile(glyph, font / glyph.name)
+        print("Packing the shared system font", flush=True)
         python("bcfnt.py", "-c", "-y", "-f", "code.bcfnt", cwd=font)
         shutil.copyfile(font / "code.bcfnt", target)
 

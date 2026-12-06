@@ -104,8 +104,11 @@ def download_pack(archive, pack, report):
 
 
 def archive_digest(path):
+    checksum = hashlib.sha256()
     with path.open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
+        while chunk := source.read(1024 * 1024):
+            checksum.update(chunk)
+    return checksum.hexdigest()
 
 
 def install_pack(userdata, pack, report, local_zip=None):

@@ -316,8 +316,15 @@ def protect_sampled_textures(source):
         '    uint64_t mod_hash = 0;')
     source = replace_once(source,
         'std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, CachedTexture> textures;',
-        '''using TextureKey = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, int>;
-std::map<TextureKey, CachedTexture> textures;''')
+        '''// Native textures can be rewritten at the same address. Replacements
+// instead have immutable pixels for a given guest fingerprint, shape,
+// format and pack, even if a new room loads the texture at another address.
+using TextureKey = std::tuple<uint64_t, uint32_t, uint32_t, uint32_t, int>;
+std::map<TextureKey, CachedTexture> textures;
+// Multiple native addresses can refer to the same replacement; refusal
+// history follows the immutable replacement key, not those addresses.
+struct HdRetry { uint64_t at = 0; unsigned failures = 0; };
+std::map<TextureKey, HdRetry> rejected_hd;''')
     source = replace_once(source, '#include "vulkan_submission.inc"', '''#include "vulkan_submission.inc"
 
 std::vector<SDL_GPUTexture *> retiring_textures;
@@ -343,7 +350,8 @@ bool texture_queued(SDL_GPUTexture *texture) {
         mipmaps = it->second.levels > 1;
         it->second.last_used = use_clock;
         return it->second.tex;
-    }''', '''    const TextureKey key{t.addr, t.width, t.height, t.format, hd_pack_quality};
+    }''', '''    const TextureKey key{hd_pack_quality ? fingerprint : uint64_t(t.addr),
+                         t.width, t.height, t.format, hd_pack_quality};
     const TextureKey native_key{t.addr, t.width, t.height, t.format, 0};
     auto it = textures.find(key);
     const auto matches = [&](auto entry) {
@@ -358,18 +366,21 @@ bool texture_queued(SDL_GPUTexture *texture) {
     const auto native = hd_pack_quality ? textures.find(native_key) : it;
     const unsigned quality_bit = 1u << hd_pack_quality;
     if (hd_pack_quality && matches(native) && (native->second.missing_hd & quality_bit))
+        return use(native->second);
+    auto retry = hd_pack_quality ? rejected_hd.find(key) : rejected_hd.end();
+    const bool waiting_for_hd = retry != rejected_hd.end() && use_clock < retry->second.at;
+    if (waiting_for_hd && matches(native))
         return use(native->second);''')
+    source = replace_once(source, '''    if (hd_pack_quality) pack = sm3dl::load_pack_texture''',
+        '''    if (hd_pack_quality && !waiting_for_hd) pack = sm3dl::load_pack_texture''')
     source = replace_once(source,
         '    const HdImage *hd = hd_pack_quality && pack.rgba.empty() ? hd_texture(h) : nullptr;',
-        '''    const HdImage *hd = hd_pack_quality && pack.rgba.empty() ? hd_texture(h) : nullptr;
-    const bool replaced = !pack.rgba.empty() || hd;
-    if (!replaced) {
-        it = native;
-        if (matches(it)) {
-            it->second.missing_hd |= quality_bit;
-            return use(it->second);
-        }
-    }''')
+        '    const HdImage *hd = hd_pack_quality && !waiting_for_hd && pack.rgba.empty() ? hd_texture(h) : nullptr;')
+    source = replace_once(source, '    const uint32_t levels = pack.rgba.empty()',
+        '    uint32_t levels = pack.rgba.empty()')
+    source = replace_once(source, '''    mipmaps = levels > 1;
+    uint32_t changes = it != textures.end() && it->second.hash != 0 ? it->second.changes + 1 : 0;''',
+        '    uint32_t changes = 0;')
     source = replace_once(source, '''    if (it != textures.end() && (it->second.w != w || it->second.h != th || it->second.levels != levels)) { // an HD texture came or went
         SDL_ReleaseGPUTexture(dev, it->second.tex);
         textures.erase(it);
@@ -379,29 +390,73 @@ bool texture_queued(SDL_GPUTexture *texture) {
         it = textures.emplace(key, CachedTexture{make_texture(w, th, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
                                                               SDL_GPU_TEXTUREUSAGE_SAMPLER | (mipmaps ? SDL_GPU_TEXTUREUSAGE_COLOR_TARGET : 0),
                                                               levels), fingerprint, use_clock, w, th})
-                 .first;''', '''    const bool resize = it != textures.end() &&
-        (it->second.w != w || it->second.h != th || it->second.levels != levels);
-    // All uploads in a batch are encoded before its draws. Never overwrite
-    // a texture a previous draw in this batch still expects to sample.
-    if (it != textures.end() && (resize || texture_queued(it->second.tex))) {
-        auto *old = it->second.tex;
-        retire_sampled_texture(old);
-        if (resize) {
-            textures.erase(it);
-            it = textures.end();
+                 .first;''', '''    const auto ensure_sampled = [&](const TextureKey &target, bool optional) {
+        const bool present = it != textures.end();
+        const bool resize = present &&
+            (it->second.w != w || it->second.h != th || it->second.levels != levels);
+        // Uploads run before the batch's draws. Don't change a version that
+        // a previous draw still expects to sample.
+        if (present && !resize && !texture_queued(it->second.tex)) return true;
+        const auto usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | (levels > 1 ? SDL_GPU_TEXTUREUSAGE_COLOR_TARGET : 0);
+        auto *next = optional ?
+            try_make_texture(w, th, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, usage, levels) :
+            make_texture(w, th, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, usage, levels);
+        if (!next) return false;
+        if (present) {
+            retire_sampled_texture(it->second.tex);
+            if (resize) it->second = CachedTexture{next, fingerprint, use_clock, w, th};
+            else it->second.tex = next;
+            if (std::getenv("SM3DL_TRACE_TEXTURE_UPLOADS"))
+                LOG("gpu: preserved a pending texture version at %08x", t.addr);
         } else {
-            it->second.tex = make_texture(w, th, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
-                SDL_GPU_TEXTUREUSAGE_SAMPLER | (mipmaps ? SDL_GPU_TEXTUREUSAGE_COLOR_TARGET : 0), levels);
+            it = textures.emplace(target, CachedTexture{next, fingerprint, use_clock, w, th}).first;
         }
-        if (std::getenv("SM3DL_TRACE_TEXTURE_UPLOADS"))
-            LOG("gpu: preserved a pending texture version at %08x", t.addr);
+        return true;
+    };
+
+    bool replaced = !pack.rgba.empty() || hd;
+    const bool hd_refused = replaced && !ensure_sampled(key, true);
+    if (hd_refused) {
+        // The replacement is optional, including its mip chain. Don't mark
+        // it as missing from the pack; give this material time before retrying.
+        if (std::getenv("SM3DL_TRACE_HD_TEXTURES"))
+            LOG("HD textures: %016llx allocation refused (%ux%u); using native texture at frame %llu",
+                (unsigned long long)fingerprint, w, th, (unsigned long long)use_clock);
+        if (retry == rejected_hd.end()) {
+            constexpr size_t retry_limit = 128;
+            if (rejected_hd.size() == retry_limit) {
+                const auto oldest = std::min_element(rejected_hd.begin(), rejected_hd.end(),
+                    [](const auto &a, const auto &b) { return a.second.at < b.second.at; });
+                rejected_hd.erase(oldest);
+            }
+            retry = rejected_hd.emplace(key, HdRetry{}).first;
+        }
+        constexpr uint64_t retry_delay[] = {120, 480, 1800};
+        auto &backoff = retry->second;
+        backoff.at = use_clock + retry_delay[backoff.failures];
+        if (backoff.failures + 1 < std::size(retry_delay)) ++backoff.failures;
+        pack = {};
+        hd = nullptr;
+        replaced = false;
+        w = t.width, th = t.height, levels = 1;
+    } else if (replaced && retry != rejected_hd.end()) {
+        rejected_hd.erase(retry);
     }
-    if (it == textures.end())
-        it = textures.emplace(replaced ? key : native_key,
-                 CachedTexture{make_texture(w, th, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
-                                            SDL_GPU_TEXTUREUSAGE_SAMPLER | (mipmaps ? SDL_GPU_TEXTUREUSAGE_COLOR_TARGET : 0),
-                                            levels), fingerprint, use_clock, w, th}).first;
-    it->second.missing_hd = replaced ? 0 : quality_bit;''')
+    if (!replaced) {
+        it = native;
+        const auto note_hd_result = [&] {
+            if (!hd_refused && !waiting_for_hd) it->second.missing_hd |= quality_bit;
+        };
+        if (matches(it)) {
+            note_hd_result();
+            return use(it->second);
+        }
+        if (it != textures.end() && it->second.hash != 0) changes = it->second.changes + 1;
+        ensure_sampled(native_key, false);
+        it->second.missing_hd = 0;
+        note_hd_result();
+    }
+    mipmaps = levels > 1;''')
     source = replace_once(source, '            SDL_ReleaseGPUTexture(dev, it->second.tex);\n            it = textures.erase(it);',
         '            retire_sampled_texture(it->second.tex);\n            it = textures.erase(it);')
     source = replace_once(source, '''void end_list() {
@@ -417,11 +472,18 @@ bool texture_queued(SDL_GPUTexture *texture) {
         // SDL defers releasing in-flight GPU resources. Rebuild textures at a guest list boundary.
         for (const auto &[key, entry] : textures) SDL_ReleaseGPUTexture(dev, entry.tex);
         textures.clear();
-        hd_pack_quality = hd;''', '''        // Apply the menu request on the guest render thread. Each draw retains
-        // the variant it was created with. Evict only inactive replacements.
         hd_pack_quality = hd;
-        trim_inactive_hd_textures(hd);''')
-    return replace_once(source, '''void begin_list() {
+        LOG("HD textures: %s", sm3dl::hd_quality_name(hd));
+    }''', '''        prepare_hd_switch(hd, hd_frame_boundary);
+    } else if (hd_preparing) {
+        sm3dl::clear_hd_warmup(); // the request was cancelled before it became active
+        hd_preparing = 0;
+        if (std::getenv("SM3DL_TRACE_HD_TEXTURES")) LOG("HD warmup: cancelled");
+    } else if (hd_warm_until && use_clock >= hd_warm_until) {
+        sm3dl::clear_hd_warmup();
+        hd_warm_until = 0;
+    }''')
+    source = replace_once(source, '''void begin_list() {
     list_commands.recording = true;''', '''uint64_t sampled_texture_bytes(const CachedTexture &entry) {
     uint64_t total = 0;
     for (uint32_t level = 0; level < entry.levels; ++level)
@@ -457,8 +519,80 @@ void trim_inactive_hd_textures(int quality) {
             (unsigned long long)(before >> 20), (unsigned long long)(bytes >> 20));
 }
 
+int hd_preparing = 0;
+int64_t hd_prepare_begin = 0;
+int64_t hd_prepare_deadline = 0;
+uint64_t hd_warm_until = 0;
+uint64_t hd_last_list_frame = ~uint64_t{0};
+
+void prepare_hd_switch(int quality, bool frame_boundary) {
+    static const bool synchronous = std::getenv("SM3DL_HD_SYNC_SWITCH") != nullptr;
+    static const bool short_deadline = std::getenv("SM3DL_TEST_HD_SHORT_DEADLINE") != nullptr;
+    if (!quality || quality != hd_preparing) {
+        if (hd_preparing || hd_warm_until) sm3dl::clear_hd_warmup();
+        hd_preparing = 0;
+        hd_warm_until = 0;
+        if (quality && !synchronous) {
+            std::vector<sm3dl::PackTextureKey> visible;
+            for (const auto &[key, entry] : textures) {
+                const auto &[id, width, height, format, pack] = key;
+                (void)id;
+                if (!entry.hash || use_clock - entry.last_used > 2 || (pack && pack != hd_pack_quality)) continue;
+                if (!textures.contains(TextureKey{entry.hash, width, height, format, quality}))
+                    visible.push_back({entry.hash, width, height, format});
+            }
+            std::sort(visible.begin(), visible.end());
+            visible.erase(std::unique(visible.begin(), visible.end()), visible.end());
+            if (sm3dl::warm_hd_textures(quality, visible)) {
+                hd_preparing = quality;
+                hd_prepare_begin = now_ns();
+                // While the worker is preparing this pack the game is still
+                // presenting the previous one. Switching too early forces
+                // the missing PNGs onto the render thread and stalls it.
+                hd_prepare_deadline = hd_prepare_begin + (short_deadline ? 550'000'000 : 1'250'000'000);
+            }
+        }
+    }
+    if (hd_preparing) {
+        const auto now = now_ns();
+        const bool still_decoding = sm3dl::warming_hd_textures();
+        if (still_decoding && now < hd_prepare_deadline) return;
+        if (!frame_boundary) return;
+        if (still_decoding) sm3dl::stop_hd_warmup_jobs();
+        if (std::getenv("SM3DL_TRACE_HD_TEXTURES"))
+            LOG("HD warmup: %s after %.1f ms", still_decoding ? "deadline reached" : "ready",
+                double(now - hd_prepare_begin) / 1e6);
+    }
+    // Several PICA lists can contribute to one image. Even when decoding
+    // finishes between them, draw the rest of that image with the old pack.
+    if (!frame_boundary) return;
+    if (hd_preparing) hd_warm_until = use_clock + 90;
+    hd_preparing = 0;
+    hd_pack_quality = quality;
+    trim_inactive_hd_textures(quality);
+    LOG("HD textures: %s", sm3dl::hd_quality_name(quality));
+}
+
 void begin_list() {
+    const bool hd_frame_boundary = use_clock != hd_last_list_frame;
+    hd_last_list_frame = use_clock;
     list_commands.recording = true;''')
+    source = replace_once(source, '''    if (scale != render_scale || margin != render_margin) {
+        // Preserve guest-visible color buffers before rebuilding targets at the new size.''', '''    // A frame can contain several PICA lists. Keep the existing render
+    // targets until the next top LCD frame so a settings change can't
+    // rebuild them while the guest is still drawing into the current one.
+    static const bool immediate_display_rebuild = std::getenv("SM3DL_GPU_IMMEDIATE_DISPLAY_REBUILD") != nullptr;
+    if ((hd_frame_boundary || immediate_display_rebuild) && (scale != render_scale || margin != render_margin)) {
+        // Preserve guest-visible color buffers before rebuilding targets at the new size.''')
+    return replace_once(source, '''        render_scale = scale;
+        render_margin = margin;
+    }''', '''        render_scale = scale;
+        render_margin = margin;
+        static const bool trace_rebuilds = std::getenv("SM3DL_TRACE_DISPLAY_REBUILDS") != nullptr;
+        if (trace_rebuilds)
+            LOG("graphics: rebuilt targets at top frame %llu, scale %d, margin %d",
+                static_cast<unsigned long long>(use_clock), scale, margin);
+    }''')
 
 
 def bound_upload_staging(source):
@@ -470,9 +604,9 @@ def bound_upload_staging(source):
     start = source.index('    if (!total) return;', source.index('uint64_t upload_pending('))
     end = source.index('    if (!map) {', start)
     source = source[:start] + '''    if (!total) return 0;
-    const auto staging = acquire_upload_staging(total);
+    auto staging = acquire_upload_staging(total);
+    auto *map = map_upload_staging(total, staging);
     auto *tb = staging.buffer;
-    auto *map = tb ? static_cast<uint8_t *>(SDL_MapGPUTransferBuffer(dev, tb, !staging.transient)) : nullptr;
 ''' + source[end:]
     source = replace_once(source, '        texture_uploads.clear(), surface_loads.clear();\n        return;',
         '        if (tb && staging.transient) SDL_ReleaseGPUTransferBuffer(dev, tb);\n'
@@ -505,6 +639,404 @@ def idempotent_lighting_writes(source):
             }''')
 
 
+def gsp_interrupt_queue(source):
+    source = replace_once(source, '#include "service.h"',
+                          '#include "service.h"\n#include "gsp_interrupt_queue.h"')
+    return replace_once(source, '''            uint8_t index = q[0], count = q[1];
+            if (count >= 0x34) {
+                q[2] = 1; // missed
+                continue;
+            }
+            q[0xC + (index + count) % 0x34] = irq;
+            q[1] = uint8_t(count + 1);
+            if (events[t]) events[t]->signal();''', '''            static const bool trace = std::getenv("SM3DL_TRACE_GSP_RELAY") != nullptr;
+            static const bool legacy = std::getenv("SM3DL_TEST_GSP_LEGACY_RELAY") != nullptr;
+            const unsigned count = q[1];
+            if (legacy) {
+                if (count >= 0x34) {
+                    if (trace) LOG("gsp relay: legacy IRQ %u lost at %u", unsigned(irq), count);
+                    q[2] = 1;
+                    continue;
+                }
+                q[0xC + (q[0] + count) % 0x34] = irq;
+                q[1] = uint8_t(count + 1);
+            } else {
+                const auto result = sm3dl::enqueue_gsp_interrupt(q, irq);
+                if (result != sm3dl::GspIrqResult::queued) {
+                    if (trace && result != sm3dl::GspIrqResult::vblank_disabled)
+                        LOG("gsp relay: IRQ %u not queued at %u (reason %u)", unsigned(irq), count, unsigned(result));
+                    continue;
+                }
+            }
+            if (events[t]) events[t]->signal();''')
+
+
+def gsp_command_queue(source):
+    source = replace_once(source, '#include "gsp_interrupt_queue.h"',
+                          '#include "gsp_interrupt_queue.h"\n#include "gsp_command_queue.h"')
+    source = replace_once(source, '    std::mutex gx_lock;',
+                          '    std::mutex gx_lock;\n    sm3dl::GspQueueDrain gx_drain;')
+    source = replace_once(source, '''        uint8_t index = q[0], count = q[1];
+        for (uint8_t i = 0; i < count; i++) {
+            uint32_t c[8];
+            std::memcpy(c, q + 0x20 + ((index + i) % 15) * 0x20, sizeof c);
+            run_command(c, lk);
+        }
+        q[0] = uint8_t((index + count) % 15);
+        q[1] = 0;''', '''        sm3dl::GspCommand command;
+        while (sm3dl::pop_gsp_command(q, command)) run_command(command.data(), lk);''')
+    return replace_once(source, '            for (uint32_t t = 0; t < threads; t++) process_queue(t, *req.lock);',
+                          '''            gx_drain.run([&] {
+                for (uint32_t t = 0; t < threads; t++) process_queue(t, *req.lock);
+            });''')
+
+
+def software_visibility(source):
+    source = replace_once(source, '    bool depth_test = false, depth_write = false;',
+                          '    bool depth_test = false, depth_write = false, early_depth_reject = false;')
+    source = replace_once(source, '''    latch_output_merger();
+    latch_rasterizer();''', '''    latch_output_merger();
+    static const bool reference_raster = std::getenv("SM3DL_TEST_LATE_SOFTWARE_DEPTH") != nullptr;
+    // With no stencil writes, a failed depth comparison had no side effect,
+    // whether or not the pixel would have passed its texture's alpha test.
+    cur.early_depth_reject = !reference_raster && cur.depth && cur.depth_test && !cur.stencil;
+    latch_rasterizer();''')
+    source = replace_once(source, '''    depth = std::clamp(depth, 0.0f, 1.0f);
+
+    auto attr =''', '''    depth = std::clamp(depth, 0.0f, 1.0f);
+
+    // The depth buffer is read-only at this point. Preserve the existing
+    // order of alpha testing, depth/stencil writes and blending on survivors.
+    uint32_t index = 0, z = 0;
+    if (st.early_depth_reject) {
+        index = tiled_index(uint32_t(x), st.height - 1 - uint32_t(y), st.width);
+        const uint8_t *dp = st.depth + index * st.depth_bpp;
+        const uint32_t stored = st.depth_format == 0 ? load16(dp) : dp[0] | (dp[1] << 8) | (dp[2] << 16);
+        z = uint32_t(depth * float(st.depth_max));
+        if (!test(st.depth_func, z, stored)) return;
+    }
+
+    auto attr =''')
+    source = replace_once(source, '''    uint32_t index = tiled_index(uint32_t(x), st.height - 1 - uint32_t(y), st.width);
+
+    // stencil and depth''', '''    if (!st.early_depth_reject)
+        index = tiled_index(uint32_t(x), st.height - 1 - uint32_t(y), st.width);
+
+    // stencil and depth''')
+    source = replace_once(source, '''        uint32_t z = uint32_t(depth * float(st.depth_max));
+        auto update_stencil''', '''        if (!st.early_depth_reject) z = uint32_t(depth * float(st.depth_max));
+        auto update_stencil''')
+    return replace_once(source, '''        if (st.depth_test && !test(st.depth_func, z, stored)) {''',
+                        '''        if (st.depth_test && !st.early_depth_reject && !test(st.depth_func, z, stored)) {''')
+
+
+def software_texture_coordinates(source):
+    source = replace_once(source, '#include "internal.h"',
+                          '#include "internal.h"\n#include "pica_texture_coordinates.h"')
+    source = replace_once(source, 'if (!t.mag_linear) return fetch(t, int(std::floor(s)), int(std::floor(tt)));',
+                          '''static const bool reference = std::getenv("SM3DL_TEST_SOFTWARE_WRAP_REFERENCE") != nullptr;
+    const auto hx = [&](int x) { return sm3dl::pica_texture_axis(x, int(t.width), t.wrap_s); };
+    const auto vy = [&](int y) { return sm3dl::pica_texture_axis(y, int(t.height), t.wrap_t); };
+    const auto read = [&](int x, int y) {
+        return x < 0 || y < 0 ? t.border : texel(t, uint32_t(x), t.height - 1 - uint32_t(y));
+    };
+    if (!t.mag_linear) {
+        const int x = int(std::floor(s)), y = int(std::floor(tt));
+        return reference ? fetch(t, x, y) : read(hx(x), vy(y));
+    }''')
+    return replace_once(source,
+                        '    Rgba c00 = fetch(t, x, y), c10 = fetch(t, x + 1, y), c01 = fetch(t, x, y + 1), c11 = fetch(t, x + 1, y + 1);',
+                        '''    Rgba c00, c10, c01, c11;
+    if (reference) {
+        c00 = fetch(t, x, y), c10 = fetch(t, x + 1, y), c01 = fetch(t, x, y + 1), c11 = fetch(t, x + 1, y + 1);
+    } else {
+        const int x0 = hx(x), y0 = vy(y);
+        // A zero fixed-point weight contributes exactly nothing. Otherwise
+        // wrap each of the two coordinates once per axis, not once per texel.
+        const int x1 = wx ? hx(x + 1) : x0, y1 = wy ? vy(y + 1) : y0;
+        c00 = read(x0, y0);
+        c10 = x0 == x1 ? c00 : read(x1, y0);
+        c01 = y0 == y1 ? c00 : read(x0, y1);
+        c11 = x0 == x1 ? c01 : y0 == y1 ? c10 : read(x1, y1);
+    }''')
+
+
+def preserve_layout_width(source):
+    source = replace_once(source, '''    auto relayout = [&] {
+        redraw_requested = true;''', '''    auto relayout = [&] {
+        // Updating SDL's aspect constraint can resize the client on its own.
+        // Preserve the width that the player had before applying that limit,
+        // so toggling layouts can't successively shrink a window.
+        int previous_client_width = 0;
+        SDL_GetWindowSize(window, &previous_client_width, nullptr);
+        redraw_requested = true;''')
+    return replace_once(source, '''        if ((first_layout || changed_lock || old_w != layout.w || old_h != layout.h) &&
+            !(SDL_GetWindowFlags(window) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED))) {
+            int ww, wh;
+            SDL_GetWindowSize(window, &ww, &wh);''', '''        if (previous_client_width > 0 && (first_layout || changed_lock || old_w != layout.w || old_h != layout.h) &&
+            !(SDL_GetWindowFlags(window) & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED))) {
+            const int ww = previous_client_width;''')
+
+
+def batch_resize_readbacks(source):
+    source = replace_once(source, '// ---- HD textures ----',
+                          '#include "vulkan_resize_readback.inc"\n\n// ---- HD textures ----')
+    return replace_once(source, '''        for (const auto &s : surfaces) {
+            if (!s->depth && s->drawn && !s->reload && !overwritten(s.get()))
+                download_surface(s.get());
+        }
+        release_twins();''', '''        preserve_resize_surfaces();
+        release_twins();''')
+
+
+def runtime_capture_details(source):
+    source = replace_once(source, '#include "display_options.h"',
+        '#include "display_options.h"\n#include "runtime_presentation.h"')
+    source = replace_once(source, 'bool frame_dirty[2] = {false, false};',
+        'bool frame_dirty[2] = {false, false};\nuint64_t staged_top_serial = 0; // under frame_lock')
+    source = replace_once(source, 'void present(int screen, const uint8_t *rgba, int width, int height) {',
+        'void present(int screen, const uint8_t *rgba, int width, int height, bool changed) {')
+    source = replace_once(source, 'void present_gpu(int screen, SDL_GPUTexture *texture, int width, int height) {',
+        'void present_gpu(int screen, SDL_GPUTexture *texture, int width, int height, bool changed) {')
+    source = replace_once(source, '''    gpu_frame[screen] = nullptr;
+    frame_dirty[screen] = true;''', '''    gpu_frame[screen] = nullptr;
+    frame_dirty[screen] = true;
+    if (screen == 0 && changed) ++staged_top_serial;''')
+    source = replace_once(source, '''    gpu_frame[screen] = texture;
+    frame_width[screen] = width, frame_height[screen] = height;
+    frame_dirty[screen] = true;''', '''    gpu_frame[screen] = texture;
+    frame_width[screen] = width, frame_height[screen] = height;
+    frame_dirty[screen] = true;
+    if (screen == 0 && changed) ++staged_top_serial;''')
+    source = replace_once(source, '''    uint64_t presentation_since = SDL_GetTicksNS();
+    uint64_t longest_present = 0;
+    unsigned presentations = 0;''', '''    sm3dl::PresentationTiming presentation_timing;
+    uint64_t shown_top_serial = 0;
+    int shown_top_width = 0, shown_top_height = 0;''')
+    source = replace_once(source, '''                if (!frame_dirty[i]) continue;
+                if (gpu_frame[i])''', '''                if (!frame_dirty[i]) continue;
+                if (i == 0) {
+                    shown_top_serial = staged_top_serial;
+                    shown_top_width = frame_width[i];
+                    shown_top_height = frame_height[i];
+                }
+                if (gpu_frame[i])''')
+    source = replace_once(source, '    void tick(int frame, SDL_Renderer *renderer, const Layout &layout) {',
+        '    void tick(int frame, SDL_Renderer *renderer, const Layout &layout, bool &capture_requested) {')
+    source = replace_once(source, '            } else if (w == "log") {',
+        '            } else if (w == "report") {\n                capture_requested = true;\n            } else if (w == "log") {')
+    source = replace_once(source, '        if (control) control.tick(top_frames, renderer, layout);',
+        '        if (control) control.tick(top_frames, renderer, layout, capture_requested);')
+    source = replace_once(source, '''            for (uint64_t t : scene.bottom_textures) f << " " << std::hex << t << std::dec;
+            f << "\\n";
+            LOG("captured %s", (dir / name).string().c_str());''', '''            for (uint64_t t : scene.bottom_textures) f << " " << std::hex << t << std::dec;
+            const auto &timing = presentation_timing.recent();
+            const double seconds = double(timing.ns) / SDL_NS_PER_SECOND;
+            const auto *display_mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
+            const char *renderer_name = SDL_GetRendererName(renderer);
+            int width = 0, height = 0, effective_vsync = 0;
+            SDL_GetRenderOutputSize(renderer, &width, &height);
+            const bool know_vsync = SDL_GetRenderVSync(renderer, &effective_vsync);
+            f << "\\nrenderer " << (renderer_name ? renderer_name : "unknown")
+              << "\\nscene_renderer " << (pica::gpu::active() ? "GPU" : "CPU")
+              << "\\ngpu " << (pica::gpu::active() ? gpu_description : "none")
+              << "\\nactive_fps_mode " << sm3dl::boot_fps() << "\\nselected_fps_mode " << s.fps_target
+              << "\\nselected_upscaling " << s.resolution << "\\nselected_hd_quality " << s.hd_quality
+              << "\\naspect_mode " << s.aspect_ratio << "\\nsingle_screen " << s.single_screen
+              << "\\nfullscreen " << ((SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0)
+              << "\\nrequested_vsync " << s.vsync
+              << "\\neffective_vsync " << (know_vsync ? effective_vsync : -2)
+              << "\\nmonitor_hz " << (display_mode ? display_mode->refresh_rate : 0.0f)
+              << "\\nwindow_pixels " << width << " " << height
+              << "\\ntop_lcd_pixels " << shown_top_width << " " << shown_top_height
+              << "\\nsample_seconds " << seconds
+              << "\\nsuccessful_window_presents_per_second " << (seconds > 0 ? timing.presents / seconds : 0)
+              << "\\ntop_buffer_changes_presented_per_second " << (seconds > 0 ? timing.top_images / seconds : 0)
+              << "\\ntop_images_replaced_before_present " << timing.replaced_top_images
+              << "\\ntop_image_gaps " << timing.top_gaps << "\\nlate_top_image_gaps " << timing.late_top_gaps
+              << "\\nlate_top_gap_threshold_ms " << (sm3dl::boot_fps() == 60 ? 25 : 50)
+              << "\\nlongest_top_gap_ms " << double(timing.longest_top_gap_ns) / SDL_NS_PER_MS
+              << "\\nlongest_present_call_ms " << double(timing.longest_present_ns) / SDL_NS_PER_MS << "\\n";
+            LOG("captured %s", (dir / name).string().c_str());''')
+    return replace_once(source, '''        const uint64_t present_start = log_presentation ? SDL_GetTicksNS() : 0;
+        const bool presented = SDL_RenderPresent(renderer);
+        if (log_presentation) {
+            const uint64_t now = SDL_GetTicksNS();
+            longest_present = std::max(longest_present, now - present_start);
+            presentations += presented;
+            const uint64_t elapsed = now - presentation_since;
+            if (elapsed >= 5 * SDL_NS_PER_SECOND) {
+                LOG("presentation: %.1f/s, longest call %.2f ms",
+                    double(presentations) * SDL_NS_PER_SECOND / double(elapsed),
+                    double(longest_present) / SDL_NS_PER_MS);
+                presentation_since = now;
+                longest_present = 0;
+                presentations = 0;
+            }
+        }''', '''        const uint64_t present_start = SDL_GetTicksNS();
+        const bool presented = SDL_RenderPresent(renderer);
+        const uint64_t present_end = SDL_GetTicksNS();
+        const bool sample_ready = presentation_timing.sample(present_end, present_end - present_start,
+                                                            presented, shown_top_serial, sm3dl::boot_fps());
+        if (sample_ready && log_presentation) {
+            const auto &sample = presentation_timing.recent();
+            LOG("presentation: %.1f/s, longest call %.2f ms",
+                double(sample.presents) * SDL_NS_PER_SECOND / double(sample.ns),
+                double(sample.longest_present_ns) / SDL_NS_PER_MS);
+        }''')
+
+
+def runtime_capture_header(source):
+    source = replace_once(source, 'void present(int screen, const uint8_t *rgba, int width, int height);',
+        'void present(int screen, const uint8_t *rgba, int width, int height, bool changed);')
+    return replace_once(source, 'void present_gpu(int screen, SDL_GPUTexture *texture, int width, int height);',
+        'void present_gpu(int screen, SDL_GPUTexture *texture, int width, int height, bool changed);')
+
+
+def runtime_capture_scanout(source):
+    source = replace_once(source, '    SDL_GPUTexture *previous_top_frame = nullptr;',
+        '    SDL_GPUTexture *previous_top_frame = nullptr;\n    uint32_t previous_cpu_top_address = 0;')
+    source = replace_once(source, '            if (screen == 0 && frame != previous_top_frame) {',
+        '''            // Use the same notion of a new GPU LCD buffer as the existing
+            // trace. CPU scanout uses the original guest LCD swap address.
+            const bool changed = screen == 0 && (frame != previous_top_frame ||
+                (!frame && lcd[0].addr != previous_cpu_top_address));
+            if (screen == 0) previous_cpu_top_address = frame ? 0 : lcd[0].addr;
+            if (screen == 0 && frame != previous_top_frame) {''')
+    source = replace_once(source, 'frontend::present_gpu(screen, frame, gw, gh);',
+        'frontend::present_gpu(screen, frame, gw, gh, changed);')
+    source = replace_once(source, 'frontend::present(screen, pixels.data(), int(columns), int(height));',
+        'frontend::present(screen, pixels.data(), int(columns), int(height), changed);')
+    return replace_once(source, 'frontend::present(screen, pixels.data(), widths[screen], frontend::SCREEN_HEIGHT);',
+        'frontend::present(screen, pixels.data(), widths[screen], frontend::SCREEN_HEIGHT, changed);')
+
+
+def vulkan_lighting_quaternions(source):
+    source = replace_once(source, '#include "gpu.h"', '#include "gpu.h"\n#include "pica_quaternion_alignment.h"')
+    return replace_once(source, '''    for (int i = 0; i < 3; i++) {
+        vertices.push_back(lab_pack_vertex(*v[i], kx, ky[i], shift));
+    }
+    if (interp_on) tri_ids.push_back(tri);''', '''    const size_t first = vertices.size();
+    for (int i = 0; i < 3; i++) {
+        vertices.push_back(lab_pack_vertex(*v[i], kx, ky[i], shift));
+    }
+    if (cur.fu.flags[0] & 1) {
+        align_lighting_quaternion(vertices[first].quat, vertices[first + 1].quat);
+        align_lighting_quaternion(vertices[first].quat, vertices[first + 2].quat);
+    }
+    if (interp_on) tri_ids.push_back(tri);''')
+
+
+def software_lighting_quaternions(source):
+    source = replace_once(source, '#include "internal.h"', '#include "internal.h"\n#include "pica_quaternion_alignment.h"')
+    return replace_once(source, '''    in[0] = v0, in[1] = v1, in[2] = v2;
+    int n = 3;''', '''    in[0] = v0, in[1] = v1, in[2] = v2;
+    if (cur.lighting) {
+        align_lighting_quaternion(in[0].a + QUAT, in[1].a + QUAT);
+        align_lighting_quaternion(in[0].a + QUAT, in[2].a + QUAT);
+    }
+    int n = 3;''')
+
+
+def pooled_geometry_uploads(source):
+    source = replace_once(source,
+        'uint64_t upload_pending(SDL_GPUCommandBuffer *cmd, SDL_GPUBuffer **vbuf, SDL_GPUBuffer **ibuf) {',
+        'uint64_t upload_pending(SDL_GPUCommandBuffer *cmd, GeometryUpload &vertex, GeometryUpload &index) {')
+    source = replace_once(source, '''    if (vbytes) {
+        SDL_GPUBufferCreateInfo bi{SDL_GPU_BUFFERUSAGE_VERTEX, uint32_t(vbytes), 0};
+        *vbuf = SDL_CreateGPUBuffer(dev, &bi);
+        if (!*vbuf) out_of_gpu_memory(), *vbuf = SDL_CreateGPUBuffer(dev, &bi);
+        if (*vbuf) { // otherwise this batch isn't drawn
+            SDL_GPUTransferBufferLocation src{tb, uint32_t(vert_at)};
+            SDL_GPUBufferRegion dst{*vbuf, 0, uint32_t(vbytes)};
+            SDL_UploadToGPUBuffer(copy, &src, &dst, false);
+        }
+    }
+    if (ibytes) {
+        const uint32_t size = uint32_t(geometry_bytes - vbytes);
+        SDL_GPUBufferCreateInfo info{SDL_GPU_BUFFERUSAGE_INDEX, size, 0};
+        *ibuf = SDL_CreateGPUBuffer(dev, &info);
+        if (!*ibuf) gpu_failure("index buffer allocation");
+        const SDL_GPUTransferBufferLocation src{tb, uint32_t(vert_at + vbytes)};
+        const SDL_GPUBufferRegion dst{*ibuf, 0, size};
+        SDL_UploadToGPUBuffer(copy, &src, &dst, false);
+    }''', '''    if (vbytes) {
+        vertex = acquire_geometry_buffer(uint32_t(vbytes), false);
+        if (!vertex.buffer) out_of_gpu_memory(), vertex = acquire_geometry_buffer(uint32_t(vbytes), false);
+        if (vertex.buffer) { // otherwise this batch isn't drawn
+            SDL_GPUTransferBufferLocation src{tb, uint32_t(vert_at)};
+            SDL_GPUBufferRegion dst{vertex.buffer, 0, uint32_t(vbytes)};
+            // The whole range read by this batch is overwritten. Cycling
+            // preserves any backing buffer a previous batch is still using.
+            SDL_UploadToGPUBuffer(copy, &src, &dst, vertex.pooled);
+        }
+    }
+    if (ibytes) {
+        const uint32_t size = uint32_t(geometry_bytes - vbytes);
+        index = acquire_geometry_buffer(size, true);
+        if (!index.buffer) gpu_failure("index buffer allocation");
+        const SDL_GPUTransferBufferLocation src{tb, uint32_t(vert_at + vbytes)};
+        const SDL_GPUBufferRegion dst{index.buffer, 0, size};
+        SDL_UploadToGPUBuffer(copy, &src, &dst, index.pooled);
+    }''')
+    source = replace_once(source, '    return staging.transient ? total : 0;',
+        '''    // A cycled bucket can allocate another backing buffer while busy.
+    // Include its full capacity in the submission retirement budget.
+    return (staging.transient ? total : 0) + (vertex.pooled ? vertex.capacity : 0) +
+           (index.pooled ? index.capacity : 0);''')
+    source = replace_once(source, '    SDL_GPUBuffer *vbuf = nullptr;\n    clear_fresh(cmd);',
+        '    clear_fresh(cmd);')
+    source = replace_once(source, '    SDL_GPUBuffer *ibuf = nullptr;\n    const auto temporary_uploads = upload_pending(cmd, &vbuf, &ibuf);',
+        '''    GeometryUpload vertex, index;
+    const auto temporary_uploads = upload_pending(cmd, vertex, index);
+    auto *vbuf = vertex.buffer, *ibuf = index.buffer;''')
+    return replace_once(source, '    if (vbuf) SDL_ReleaseGPUBuffer(dev, vbuf);\n    if (ibuf) SDL_ReleaseGPUBuffer(dev, ibuf);',
+        '''    if (vbuf && !vertex.pooled) SDL_ReleaseGPUBuffer(dev, vbuf);
+    if (ibuf && !index.pooled) SDL_ReleaseGPUBuffer(dev, ibuf);''')
+
+
+def fixed_dense_indices(source):
+    source = replace_once(source, '#include "pica.h"', '#include "pica.h"\n#include "pica_dense_index_table.h"\n#include <memory>')
+    source = replace_once(source, '''        if (!legacy) draw_indices.resize(n);
+        unique.clear();
+        for (uint32_t i = 0; i < n; i++) {''', '''        static const bool fixed = std::getenv("SM3DL_FIXED_DENSE_INDICES") && !legacy;
+        static const bool verify_fixed = std::getenv("SM3DL_TEST_DENSE_INDEX_PARITY") != nullptr;
+        if (!legacy) draw_indices.resize(n);
+        // Keep the 256 KiB scratch table lazy in diagnostic baseline runs.
+        static std::unique_ptr<DenseIndexTable> table;
+        unique.clear();
+        if (fixed) {
+            if (!table) table = std::make_unique<DenseIndexTable>();
+            if (wide) table->gather<true>(indices, n, unique, draw_indices.data());
+            else table->gather<false>(indices, n, unique, draw_indices.data());
+            table->reset(unique);
+        }
+        static std::vector<uint32_t> verify_unique;
+        if (fixed && verify_fixed) verify_unique.clear();
+        auto &old_unique = fixed ? verify_unique : unique;
+        for (uint32_t i = 0; (!fixed || verify_fixed) && i < n; i++) {''')
+    source = replace_once(source, '''                slot[index] = int32_t(unique.size());
+                unique.push_back(index);
+            }
+            if (!legacy) draw_indices[i] = uint16_t(slot[index]);
+        }
+        shaded.resize(unique.size());''', '''                slot[index] = int32_t(old_unique.size());
+                old_unique.push_back(index);
+            }
+            if (fixed) {
+                if (draw_indices[i] != uint16_t(slot[index])) fatal("Dense index mapping differs");
+            } else if (!legacy) draw_indices[i] = uint16_t(slot[index]);
+        }
+        if (fixed && verify_fixed) {
+            if (verify_unique != unique) fatal("Dense vertex source order differs");
+            for (uint32_t index : verify_unique) slot[index] = -1;
+        }
+        shaded.resize(unique.size());''')
+    return replace_once(source, '''        for (uint32_t index : unique) slot[index] = -1;
+        phase(2);''', '''        if (!fixed) for (uint32_t index : unique) slot[index] = -1;
+        phase(2);''')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('upstream', type=Path)
@@ -522,20 +1054,29 @@ def main():
     edit(src / 'video/gpu/gpu.cpp', lambda source: bound_upload_staging(protect_sampled_textures(vulkan_scheduling(source))))
     edit(src / 'video/gpu/gpu.cpp', lambda source: native_surface_scanout(overlap_gpu(indexed_gpu(lut_gpu(source)))))
     edit(src / 'video/gpu/gpu.cpp', lambda source: title_menu_gpu(lut_versions(source)))
+    edit(src / 'video/gpu/gpu.cpp', batch_resize_readbacks)
+    edit(src / 'video/gpu/gpu.cpp', vulkan_lighting_quaternions)
+    edit(src / 'video/gpu/gpu.cpp', pooled_geometry_uploads)
     edit(src / 'frontend/settings.h', settings_fields)
     edit(src / 'frontend/settings.cpp', settings_options)
     edit(src / 'frontend/sdl.cpp', lambda source: reserve_frontend(frontend_options(source)))
-    edit(src / 'frontend/sdl.cpp', title_menu_frontend)
+    edit(src / 'frontend/sdl.cpp', lambda source: preserve_layout_width(title_menu_frontend(source)))
+    edit(src / 'frontend/sdl.cpp', runtime_capture_details)
+    edit(src / 'frontend/frontend.h', runtime_capture_header)
     edit(src / 'video/pica.cpp', reserve_pica)
     edit(src / 'video/pica.cpp', title_menu_pica)
     edit(src / 'video/pica.h', title_menu_header)
     edit(src / 'video/gpu/gpu.h', lambda source: source.replace('SDL_GPUTexture *top_frame(',
         'void remember_alon_top_buffer(uint32_t address);\nSDL_GPUTexture *top_frame(', 1))
-    edit(src / 'hle/gsp.cpp', alon_gsp)
+    edit(src / 'hle/gsp.cpp', lambda source: gsp_command_queue(gsp_interrupt_queue(alon_gsp(source))))
+    edit(src / 'hle/gsp.cpp', runtime_capture_scanout)
     edit(src / 'video/pica.cpp', coherent_pica_fast)
     edit(src / 'video/pica.cpp', direct_widescreen_lists)
     edit(src / 'video/pica.cpp', lambda source: indexed_pica(dense_indices(geometry_jobs(source))))
     edit(src / 'video/pica.cpp', lambda source: overlap_pica(paired_vertices(source)))
+    edit(src / 'video/pica.cpp', fixed_dense_indices)
+    edit(src / 'video/raster.cpp', lambda source: software_lighting_quaternions(software_visibility(source)))
+    edit(src / 'video/texture.cpp', software_texture_coordinates)
     edit(src / 'video/gpu/gpu.h', lambda source: overlap_gpu_header(indexed_header(source)))
     edit(src / 'video/pica.cpp', lambda source: lut_pica(idempotent_lighting_writes(source)))
     edit(src / 'video/internal.h', lut_header)

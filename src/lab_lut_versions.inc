@@ -51,12 +51,24 @@ SDL_GPUTexture *lab_upload_lut_version() {
     }
     std::fill_n(pixels + (24 * 256 + 128) * 2, 256, 0.0f);
     SDL_UnmapGPUTransferBuffer(dev, staging);
-    auto *table = make_texture(256, 25, SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT, SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    // This cache copy is optional. The ordinary LUT can still service the draw
+    // if the driver refuses a new texture.
+    auto *table = try_make_texture(256, 25, SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT, SDL_GPU_TEXTUREUSAGE_SAMPLER, 1);
     if (!table) {
         SDL_ReleaseGPUTransferBuffer(dev, staging);
         return nullptr;
     }
-    SDL_GPUCommandBuffer *cmd = acquire_commands();
+    // Keep an immutable table's initial upload separate from the recorded
+    // scene work. Recording this upload with the HD render work could show
+    // incorrect fog across frames (the orange terrain at the start of S1-1).
+    // This boundary is only on a cache miss; hits still do not flush a batch.
+    submit_recorded_commands();
+    SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(dev);
+    if (!cmd) {
+        SDL_ReleaseGPUTransferBuffer(dev, staging);
+        SDL_ReleaseGPUTexture(dev, table);
+        return nullptr;
+    }
     SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(cmd);
     SDL_GPUTextureTransferInfo src{staging, 0, 256, 25};
     SDL_GPUTextureRegion dst{};
@@ -65,7 +77,7 @@ SDL_GPUTexture *lab_upload_lut_version() {
     SDL_EndGPUCopyPass(copy);
     // SDL retains the upload buffer reference after recording the copy.
     SDL_ReleaseGPUTransferBuffer(dev, staging);
-    submit_commands(cmd, bytes);
+    submit_now(cmd, bytes);
     return table;
 }
 
@@ -84,6 +96,7 @@ SDL_GPUTexture *lab_lut_version(bool lighting, bool fog) {
     static std::array<uint32_t, 128> fog_entries;
     static bool initialized;
     static uint64_t fog_hash, uses, uploads, evictions, fallbacks;
+    static uint64_t failed_upload_frame = ~uint64_t{0};
     static const size_t capacity = lab_lut_capacity();
     static const bool trace = std::getenv("SM3DL_LAB_LUT_VERSION_TRACE") != nullptr;
     const uint64_t use = lab_lut_lru_enabled ? ++uses : 0;
@@ -127,6 +140,12 @@ SDL_GPUTexture *lab_lut_version(bool lighting, bool fog) {
                 (unsigned long long)fallbacks, capacity, reason);
         return nullptr;
     };
+    // Leave existing immutable copies usable, but don't try to allocate a
+    // new one on every draw until the GPU has had a chance to release work.
+    if (failed_upload_frame == use_clock) {
+        last = nullptr; // the current key didn't match the previous fast-path entry
+        return nullptr;
+    }
     Version *victim = nullptr;
     if (cache.size() == capacity) {
         // SDL owns references in already encoded command buffers. DrawRec
@@ -144,7 +163,10 @@ SDL_GPUTexture *lab_lut_version(bool lighting, bool fog) {
         if (!victim) return fallback("all tables pinned by draws");
     }
     SDL_GPUTexture *texture = lab_upload_lut_version();
-    if (!texture) return fallback("upload/allocation");
+    if (!texture) {
+        failed_upload_frame = use_clock;
+        return fallback("upload/allocation");
+    }
     if (victim) {
         retire_sampled_texture(victim->texture);
         ++evictions;

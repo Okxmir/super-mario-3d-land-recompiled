@@ -244,7 +244,10 @@ def inspect_rom(stream, size, hash_rom):
     report = {"container": fmt, "size": size, "partitions": []}
     if hash_rom:
         stream.seek(0)
-        report["sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+        checksum = hashlib.sha256()
+        while chunk := stream.read(1024 * 1024):
+            checksum.update(chunk)
+        report["sha256"] = checksum.hexdigest()
     for offset, length, index in partitions:
         header, content_size, regions = read_partition(stream, offset, length, index)
         record = {

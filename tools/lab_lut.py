@@ -3,18 +3,41 @@ from coherent_pica_fast import once
 
 
 def lut_header(source):
-    return once(source, 'extern uint32_t lighting_lut[24][256];',
-                'extern uint32_t lighting_lut[24][256];\nextern uint64_t lighting_row_version[24];')
+    source = once(source, 'extern uint32_t lighting_lut[24][256];',
+                  'extern uint32_t lighting_lut[24][256];\nextern uint64_t lighting_row_version[24];')
+    return once(source, 'extern uint32_t fog_lut[128];',
+                'extern uint32_t fog_lut[128];\nextern unsigned fog_non_identity_entries;')
 
 
 def lut_pica(source):
+    source = once(source, '#include "internal.h"', '#include "internal.h"\n#include "pica_fog_identity.h"')
     source = once(source, 'uint32_t lighting_lut[24][256];',
                   'uint32_t lighting_lut[24][256];\nuint64_t lighting_row_version[24]{};')
+    source = once(source, 'uint32_t fog_lut[128];', '''uint32_t fog_lut[128];
+// Zero-initialized PICA memory means full fog, not the identity factor 1.
+unsigned fog_non_identity_entries = sm3dl::pica_fog_entries;''')
+    source = once(source, '            fog_lut[at & 127] = value;',
+                  '            sm3dl::replace_pica_fog_entry(fog_lut[at & 127], value, fog_non_identity_entries);')
     return once(source, 'if (entry != value) entry = value, ++lighting_lut_version;',
                 'if (entry != value) entry = value, ++lighting_lut_version, ++lighting_row_version[table];')
 
 
 def lut_gpu(source):
+    source = once(source, '''SDL_GPUTexture *make_texture(uint32_t w, uint32_t h, SDL_GPUTextureFormat format, SDL_GPUTextureUsageFlags usage, uint32_t levels = 1) {''',
+                  '''SDL_GPUTexture *try_make_texture(uint32_t w, uint32_t h, SDL_GPUTextureFormat format,
+                                 SDL_GPUTextureUsageFlags usage, uint32_t levels) {''')
+    source = once(source, '''    SDL_GPUTexture *t = SDL_CreateGPUTexture(dev, &info);
+    if (!t) fatal("GPU texture %ux%u: %s", w, h, SDL_GetError());''', '''    return SDL_CreateGPUTexture(dev, &info);
+}
+
+SDL_GPUTexture *make_texture(uint32_t w, uint32_t h, SDL_GPUTextureFormat format,
+                             SDL_GPUTextureUsageFlags usage, uint32_t levels = 1) {
+    auto *t = try_make_texture(w, h, format, usage, levels);
+    if (!t) fatal("GPU texture %ux%u: %s", w, h, SDL_GetError());''')
+    source = once(source, '    bool fog = (fogreg & 7) == 5;', '''    // A table that is exactly 1.0 everywhere cannot affect RGB. Avoid an
+    // unnecessary GPU lookup in that case, even if the fog opcode is set.
+    static const bool reference_fog = std::getenv("SM3DL_GPU_FORCE_IDENTITY_FOG_LOOKUP") != nullptr;
+    bool fog = (fogreg & 7) == 5 && (fog_non_identity_entries != 0 || reference_fog);''')
     source = once(source, 'std::vector<float> lut_pixels(256 * 25 * 2);', '''std::vector<float> lut_pixels(256 * 25 * 2);
 std::array<uint64_t, 24> decoded_lut_versions{};
 bool lut_initialized = false;

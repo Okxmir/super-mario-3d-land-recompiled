@@ -21,6 +21,7 @@ SDL_GPUTexture *pause_targets[3] = {};
 CoursePauseFrame pause_latest;
 unsigned hud_parts = 0;
 unsigned pause_button_rows = 0;
+unsigned map_pause_button_rows = 0;
 bool pause_confirmation = false;
 bool pause_drawn = false;
 int hud_slot = 0;
@@ -53,6 +54,7 @@ bool hide_course_pause_title(const DrawRec &d) {
 CoursePause pending_pause_panel() {
     if (pause_confirmation) return CoursePause::Confirmation;
     if (pause_button_rows == 7) return CoursePause::Buttons;
+    if (map_pause_button_rows == 3) return CoursePause::MapButtons;
     return CoursePause::None;
 }
 
@@ -64,8 +66,9 @@ unsigned course_hud_part(DrawRec &d, uint32_t dims, uint32_t blend) {
                         pause_latest.panel != CoursePause::None;
     // Localized text can use larger font textures. Identify the text by its
     // placement within the already identified pause panel.
-    const bool pause_text = (pause_button_rows || pause_confirmation) && width >= 32 && height >= 32;
-    const bool pause_focus = pause_button_rows && width == 16 && height == 16 && d.count == 6;
+    const bool has_pause_button = pause_button_rows || map_pause_button_rows;
+    const bool pause_text = (has_pause_button || pause_confirmation) && width >= 32 && height >= 32;
+    const bool pause_focus = has_pause_button && width == 16 && height == 16 && d.count == 6;
     if (((!hud || d.count > 48) && !pause_button && !dialog && !pause_text && !pause_focus) ||
         d.color->width != frontend::SCREEN_HEIGHT || d.color->height != frontend::TOP_WIDTH || d.count < 6 ||
         d.viewport.h != frontend::BOTTOM_WIDTH * d.color->scale || blend != 0x76760000)
@@ -84,28 +87,33 @@ unsigned course_hud_part(DrawRec &d, uint32_t dims, uint32_t blend) {
     if (center >= 68 && center <= 90) row = 1;
     if (center >= 125 && center <= 147) row = 2;
     if (center >= 182 && center <= 205) row = 4;
-    if (pause_button && bounds.pause_row()) {
+    // Font atlases have their own baselines. On the map the second label
+    // is above its button's center (and can use another atlas by language).
+    const unsigned map_label_row = center >= 73 && center <= 106 ? 1 : center >= 132 && center <= 174 ? 2 : 0;
+    if (pause_button && (bounds.pause_row() || bounds.map_pause_row())) {
         // Each pause option uses the same idle and pressed textures.
         // Identify the complete panel regardless of the language or HD replacement.
-        const auto hash = pause_texture_hash();
-        if (hash == 0x5811254e7d4f5210ull || hash == 0x83c9bf0261b1211aull) {
-            pause_button_rows |= row;
+        if (sm3dl::pause_button_texture(pause_texture_hash())) {
+            pause_button_rows |= bounds.pause_row();
+            map_pause_button_rows |= bounds.map_pause_row();
             d.pause_sprite = true;
         }
     }
     // Follow the pause menu into its native confirmation dialog. The same
     // dialog frame is also used outside courses, so require a preceding pause.
     if (dialog && left <= 4 && right >= 316) {
-        const auto hash = pause_texture_hash();
-        if (hash == 0x6d09173f3c0eb868ull || hash == 0xe2dc14ec290a5b50ull)
+        if (sm3dl::pause_dialog_texture(pause_texture_hash()))
             pause_confirmation = d.pause_sprite = true;
     }
     if (pause_confirmation && (pause_button ||
         (pause_text && left >= 12 && right <= 308 && bottom - top <= 62)))
         d.pause_sprite = true;
-    if (pause_text && (pause_button_rows & row) &&
-        left >= 30 && right <= 290 && bottom - top >= 13 && bottom - top <= 25)
-        d.pause_sprite = true;
+    if (pause_text && left >= 30 && right <= 290) {
+        const float height = bottom - top;
+        if (((pause_button_rows & row) && height >= 13 && height <= 25) ||
+            ((map_pause_button_rows & map_label_row) && height >= 8 && height <= 30))
+            d.pause_sprite = true;
+    }
     if (pause_focus &&
         top >= 40 && bottom <= 234 && pause_texture_hash() == 0x3beb52e71c46a364ull)
         d.pause_sprite = true;
@@ -206,6 +214,7 @@ void publish_course_hud() {
         pause_slot = (pause_slot + 1) % 3;
     }
     pause_button_rows = 0;
+    map_pause_button_rows = 0;
     pause_confirmation = false;
     pause_drawn = false;
 

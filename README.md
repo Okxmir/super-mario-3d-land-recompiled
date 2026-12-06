@@ -99,3 +99,5 @@ Keyboard bindings are shown for QWERTY and follow physical key positions. Use an
 | **Ctrl+F6** / **FPS** menu (Windows) | Save the 30 or 60 FPS selection for the next launch |
 | **F10** | Start or stop texture dumping |
 | **F12** / **Shift+F12** | Save a screenshot and diagnostics / capture a short frame sequence |
+
+For a graphics or performance report, press **F12** when the problem is visible and attach the screenshot and its matching `.txt` file from the game's `captures` folder. This text file records the renderer, GPU, active FPS mode, and recent frame timing. It counts top-screen buffer changes separately from window presents, since a window can refresh without a new game image.

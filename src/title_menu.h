@@ -12,12 +12,17 @@ SDL_GPUTexture *title_prompt_frame();
 }
 
 namespace sm3dl {
-enum class TitlePanel { None, Prompt, Menu };
+enum class TitlePanel { None, Prompt, Menu, NativePause };
 
 struct TitleRect { float x, y, w, h; };
 struct TitlePlacement { TitleRect source, dest; };
 
 constexpr TitlePlacement title_panel_placement(TitlePanel panel, float width, float height) {
+    if (panel == TitlePanel::NativePause) {
+        // A software backend has no translucent GPU sprite pass. Show the
+        // native lower LCD instead, so all buttons and touch hitboxes survive.
+        return {{0, 0, 320, 240}, {(width - 256) / 2, (height - 192) / 2, 256, 192}};
+    }
     if (panel == TitlePanel::Menu)
         return {{0, 0, 320, 240}, {(width - 320) / 2, 0, 320, height}};
     // Native window around the localized prompt. Keep it clear of the logo

@@ -20,6 +20,14 @@ constexpr bool is_course_hud(unsigned parts) {
     return std::popcount(parts & course_hud_parts) >= 3;
 }
 
+constexpr bool pause_button_texture(uint64_t hash) {
+    return hash == 0x5811254e7d4f5210ull || hash == 0x83c9bf0261b1211aull;
+}
+
+constexpr bool pause_dialog_texture(uint64_t hash) {
+    return hash == 0x6d09173f3c0eb868ull || hash == 0xe2dc14ec290a5b50ull;
+}
+
 // The original lower LCD is rotated in PICA clip space.
 struct CourseHudBounds {
     float left = 320, right = 0, top = 240, bottom = 0;
@@ -44,13 +52,25 @@ struct CourseHudBounds {
         return 0;
     }
 
+    bool pause_button() const {
+        return left >= 8 && left <= 45 && right >= 275 && right <= 312 &&
+               bottom - top >= 50 && bottom - top <= 68;
+    }
+
     unsigned pause_row() const {
-        if (left < 8 || left > 45 || right < 275 || right > 312 ||
-            bottom - top < 50 || bottom - top > 68) return 0;
+        if (!pause_button()) return 0;
         const float center = (top + bottom) / 2;
         if (center >= 68 && center <= 90) return 1;
         if (center >= 125 && center <= 147) return 2;
         if (center >= 182 && center <= 205) return 4;
+        return 0;
+    }
+
+    unsigned map_pause_row() const {
+        if (!pause_button()) return 0;
+        const float center = (top + bottom) / 2;
+        if (center >= 83 && center <= 94) return 1;
+        if (center >= 149 && center <= 161) return 2;
         return 0;
     }
 };
